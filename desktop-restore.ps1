@@ -5,8 +5,8 @@
 
 .EXAMPLE
   desktop-restore.ps1 -Save                 # take a snapshot now (a scheduled task does this every 5 minutes)
-  desktop-restore.ps1 -Restore              # ask, then restore the newest snapshot taken before the last boot
-  desktop-restore.ps1 -Restore -Latest      # the same with the newest snapshot, even one taken after boot
+  desktop-restore.ps1 -Restore              # ask, then restore the newest snapshot from before this sign-in
+  desktop-restore.ps1 -Restore -Latest      # the same with the newest snapshot, even one taken after sign-in
   desktop-restore.ps1 -Restore -Yes         # restore without asking
   desktop-restore.ps1 -Restore -WhatIf      # list what would be restored
   desktop-restore.ps1 -Watch                # stay running and save when Windows restarts, shuts down or signs out
@@ -26,6 +26,8 @@ $LogFile   = Join-Path $Root 'desktop-restore.log'
 $KeepSnaps = 300                       # about a day of 5-minute snapshots
 $Chrome    = "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe"
 $TaskName  = 'DesktopRestore-Save'
+$Marker    = Join-Path $Root 'last-restored.txt'   # name of the last snapshot restored or declined
+$RestoringName = 'Local\DesktopRestoreRestoring'  # this mutex exists while a restore is asking or running
 $StartupLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'DesktopRestore.lnk'
 New-Item -ItemType Directory -Force $SnapDir -WhatIf:$false | Out-Null
 
@@ -65,7 +67,7 @@ function Get-ChromeBrowserPids {
 function Get-WtPids { @(Get-Process WindowsTerminal -ErrorAction SilentlyContinue | ForEach-Object Id) }
 
 function Get-WindowState($w) {
-    [ordered]@{ title = $w.Title; desktop = $w.Desktop; showCmd = $w.ShowCmd
+    [ordered]@{ title = $w.Title; desktop = $w.Desktop; showCmd = $w.ShowCmd; restoreMax = $w.RestoreMax
                 rect = @($w.Left, $w.Top, $w.Right, $w.Bottom) }
 }
 
@@ -77,8 +79,22 @@ function Get-LiveClaudeSessions {
     }
 }
 
+# True until the restore offered at sign-in is answered and done. Saving before that would make a nearly
+# empty snapshot the newest one, and the next sign-in would offer that instead.
+function Test-RestorePending {
+    $m = $null
+    if ([System.Threading.Mutex]::TryOpenExisting($RestoringName, [ref]$m)) { $m.Dispose(); return $true }
+    # Right after sign-in the restore may not have started yet.
+    if (((Get-Date) - [DesktopRestore.VD]::SignInTime()).TotalMinutes -ge 3) { return $false }
+    $file = Select-Snapshot
+    [bool]$file -and -not (Test-Answered $file)
+}
+
+function Test-Answered($file) { (Test-Path $Marker) -and (Get-Content $Marker) -eq $file.Name }
+
 function Invoke-Save {
     Import-VDesk
+    if (Test-RestorePending) { Write-Log "save ($Reason): skipped, a restore is waiting or running"; return }
     [DesktopRestore.VD]::Reset()
     $wtWindows = @{}
     foreach ($w in [DesktopRestore.VD]::Windows((Get-WtPids))) { $wtWindows[$w.Hwnd] = $w }
@@ -123,7 +139,7 @@ function Set-WindowState([long]$hwnd, $state) {
     if ($null -eq $state) { return }
     $h = [IntPtr]$hwnd
     $r = $state.rect
-    [DesktopRestore.VD]::Place($h, $r[0], $r[1], $r[2], $r[3], $state.showCmd)
+    [DesktopRestore.VD]::Place($h, $r[0], $r[1], $r[2], $r[3], $state.showCmd, [bool]$state.restoreMax)
     if ($state.desktop -ge 0) { [void][DesktopRestore.VD]::MoveToDesktop($h, $state.desktop) }
 }
 
@@ -131,16 +147,17 @@ function Select-Snapshot {
     if ($Snapshot) { return Get-Item $Snapshot }
     $snaps = Get-ChildItem $SnapDir -Filter 'snap-*.json' | Sort-Object Name -Descending
     if ($Latest) { return $snaps | Select-Object -First 1 }
-    $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-    $snaps | Where-Object { $_.LastWriteTime -lt $boot } | Select-Object -First 1
+    Import-VDesk
+    $signIn = [DesktopRestore.VD]::SignInTime()
+    $snaps | Where-Object { $_.LastWriteTime -lt $signIn } | Select-Object -First 1
 }
 
 # Right after sign-in, give Explorer and the virtual-desktop service time to start.
 function Wait-ShellReady {
-    $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+    $signIn = [DesktopRestore.VD]::SignInTime()
     $deadline = (Get-Date).AddMinutes(2)
     while ((Get-Date) -lt $deadline -and
-           (-not (Get-Process explorer -ErrorAction SilentlyContinue) -or ((Get-Date) - $boot).TotalSeconds -lt 60)) {
+           (-not (Get-Process explorer -ErrorAction SilentlyContinue) -or ((Get-Date) - $signIn).TotalSeconds -lt 30)) {
         Start-Sleep 2
     }
 }
@@ -240,10 +257,9 @@ function Stop-Watcher {
 
 function Invoke-Restore {
     $file = Select-Snapshot
-    if (-not $file) { Write-Log 'restore: no snapshot from before this boot'; Write-Warning 'No snapshot to restore.'; return }
+    if (-not $file) { Write-Log 'restore: no snapshot from before this sign-in'; Write-Warning 'No snapshot to restore.'; return }
     $snap = Get-Content $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-    $marker = Join-Path $Root 'last-restored.txt'
-    if (-not $Snapshot -and -not $Latest -and (Test-Path $marker) -and (Get-Content $marker) -eq $file.Name) {
+    if (-not $Snapshot -and -not $Latest -and (Test-Answered $file)) {
         Write-Log "restore: $($file.Name) was already restored"; return
     }
     Write-Log "restore: from $($file.Name) ($(@($snap.claude).Count) Claude sessions, $(@($snap.chrome).Count) Chrome windows)"
@@ -253,15 +269,20 @@ function Invoke-Restore {
         foreach ($c in $snap.chrome) { "Chrome  desktop $($c.desktop + 1)  $($c.title)" }
         return
     }
+    $restoring = New-Object System.Threading.Mutex($false, $RestoringName)
+    try { Restore-Snapshot $snap $file } finally { $restoring.Dispose() }
+}
+
+function Restore-Snapshot($snap, $file) {
     if (-not $Yes) {
         $choice = Show-RestoreDialog $snap $file
-        if (-not $choice) { Write-Log 'restore: skipped by user'; Set-Content $marker $file.Name; return }
+        if (-not $choice) { Write-Log 'restore: skipped by user'; Set-Content $Marker $file.Name; return }
         $snap.claude = @($choice.claude)
         if (-not $choice.chrome) { $snap.chrome = @() }
         Write-Log "restore: user chose $($snap.claude.Count) Claude sessions, Chrome: $($choice.chrome)"
     }
-    Wait-ShellReady
     Import-VDesk
+    Wait-ShellReady
     [DesktopRestore.VD]::EnsureDesktops([int]$snap.desktops)
 
     # Chrome first: it takes the longest to bring its windows back.
@@ -284,7 +305,7 @@ function Invoke-Restore {
     }
 
     if ($chromeWanted) { Restore-ChromeWindows @($snap.chrome) }
-    Set-Content $marker $file.Name
+    Set-Content $Marker $file.Name
     Write-Log 'restore: done'
 }
 

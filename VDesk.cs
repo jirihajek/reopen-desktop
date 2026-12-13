@@ -68,6 +68,7 @@ namespace DesktopRestore
     {
         public long Hwnd; public int Pid; public string Title; public string Class;
         public int Left, Top, Right, Bottom; public int ShowCmd; public int Desktop;
+        public bool RestoreMax;   // minimized, and opens maximized
     }
 
     // A hidden top-level window that calls Save when Windows asks to end the session
@@ -225,7 +226,8 @@ namespace DesktopRestore
                 result.Add(new WinInfo {
                     Hwnd = h.ToInt64(), Pid = pid, Title = t.ToString(), Class = c.ToString(),
                     Left = wp.normal.L, Top = wp.normal.T, Right = wp.normal.R, Bottom = wp.normal.B,
-                    ShowCmd = wp.showCmd, Desktop = DesktopOf(h) });
+                    ShowCmd = wp.showCmd, Desktop = DesktopOf(h),
+                    RestoreMax = wp.showCmd == 2 && (wp.flags & 2 /*WPF_RESTORETOMAXIMIZED*/) != 0 });
                 return true;
             }, IntPtr.Zero);
             return result;
@@ -244,12 +246,42 @@ namespace DesktopRestore
         }
 
         // showCmd: 1 normal, 2 minimized, 3 maximized.
-        public static void Place(IntPtr hwnd, int l, int t, int r, int b, int showCmd)
+        public static void Place(IntPtr hwnd, int l, int t, int r, int b, int showCmd, bool restoreMax)
         {
             var wp = new WINDOWPLACEMENT(); wp.length = Marshal.SizeOf(wp); GetWindowPlacement(hwnd, ref wp);
             wp.normal.L = l; wp.normal.T = t; wp.normal.R = r; wp.normal.B = b;
             wp.showCmd = showCmd == 2 ? 7 /*SW_SHOWMINNOACTIVE*/ : showCmd == 3 ? 3 : 4 /*SW_SHOWNOACTIVATE*/;
             SetWindowPlacement(hwnd, ref wp);
+            if (showCmd != 2) return;
+            GetWindowPlacement(hwnd, ref wp);
+            wp.flags = restoreMax ? wp.flags | 2 : wp.flags & ~2;
+            wp.showCmd = 2;   // the flag only counts together with SW_SHOWMINIMIZED
+            SetWindowPlacement(hwnd, ref wp);
+        }
+
+        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool WTSQuerySessionInformation(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes);
+        [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct WTSINFO
+        {
+            public int State, SessionId, InBytes, OutBytes, InFrames, OutFrames, InCompressed, OutCompressed;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string WinStation;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 17)] public string Domain;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 21)] public string User;
+            public long Connect, Disconnect, LastInput, Logon, Current;
+        }
+
+        // When the user signed in to this session. Unlike the boot time, it also changes after a sign-out
+        // and after a shutdown with Fast Startup.
+        public static DateTime SignInTime()
+        {
+            IntPtr buf; int n;
+            if (!WTSQuerySessionInformation(IntPtr.Zero, -1, 24 /*WTSSessionInfo*/, out buf, out n))
+                throw new System.ComponentModel.Win32Exception();
+            try { return DateTime.FromFileTime(((WTSINFO)Marshal.PtrToStructure(buf, typeof(WTSINFO))).Logon); }
+            finally { WTSFreeMemory(buf); }
         }
     }
 }
