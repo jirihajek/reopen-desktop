@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-  Saves and restores Chrome windows and Claude Code sessions (in Windows Terminal) across a Windows restart,
-  including which virtual desktop each window was on and its position.
+  Saves and restores Chrome windows, Claude Code sessions (in Windows Terminal), FAR and File Explorer folders and
+  other desktop apps across a Windows restart, including each window's virtual desktop and position.
+  Not covered: apps running as administrator, Windows Store apps, and other Windows Terminal windows.
 
 .EXAMPLE
   desktop-restore.ps1 -Save                 # take a snapshot now (a scheduled task does this every 5 minutes)
@@ -92,6 +93,65 @@ function Test-RestorePending {
 
 function Test-Answered($file) { (Test-Path $Marker) -and (Get-Content $Marker) -eq $file.Name }
 
+# Programs whose command line may repeat whatever it did; offered unticked, and skipped by -Yes.
+$CommandHosts = 'cmd', 'powershell', 'pwsh', 'python', 'pythonw', 'py', 'pyw', 'node', 'java', 'javaw', 'wscript', 'cscript',
+                'mshta', 'bash', 'sh', 'mintty', 'wsl', 'conhost', 'rundll32', 'msiexec'
+
+# Open File Explorer windows: hwnd -> folder. Special folders come as ::{GUID}.
+function Get-ExplorerFolders {
+    $map = @{}
+    foreach ($w in @((New-Object -ComObject Shell.Application).Windows())) {
+        try { $path = $w.Document.Folder.Self.Path; if ($path) { $map[[long]$w.HWND] = $path } } catch { }
+    }
+    $map
+}
+
+# Class names can end in a per-run id, e.g. "WindowsForms10.Window.8.app.0.2a1fed" or "HwndWrapper[...]".
+function Get-ClassStem([string]$class) { [regex]::Match($class, '^[A-Za-z_]*').Value }
+
+# A trailing backslash would escape the closing quote.
+function Format-PathArgument([string]$path) { '"' + ($path -replace '\\$', '\\') + '"' }
+
+# Windows of everything except Chrome and Windows Terminal. Windows with the same "group" come back together.
+function Get-AppWindows {
+    $procs = @{}
+    foreach ($p in Get-CimInstance Win32_Process) { $procs[[int]$p.ProcessId] = $p }
+    $folders = $null
+    foreach ($w in [DesktopRestore.VD]::Windows([int[]]@($procs.Keys))) {
+        $p = $procs[$w.Pid]; $exe = $p.ExecutablePath
+        if (-not $exe -or $w.Pid -eq $PID) { continue }     # no path: runs as administrator
+        $name = [IO.Path]::GetFileNameWithoutExtension($exe)
+        if ($name -in 'chrome', 'WindowsTerminal' -or $exe -match '\\(WindowsApps|SystemApps)\\' -or
+            $w.Class -in 'ApplicationFrameWindow', 'Windows.UI.Core.CoreWindow' -or
+            $p.CommandLine -match '--remote-debugging|--enable-automation|desktop-restore\.ps1' -or
+            $w.Right -le $w.Left -or $w.Bottom -le $w.Top -or -not [DesktopRestore.VD]::IsAppWindow($w.Hwnd)) { continue }
+
+        $e = [ordered]@{ kind = 'app'; group = "$($w.Pid)"; name = $name; exe = $exe; args = ''; folder = ''; risky = $false
+                         class = Get-ClassStem $w.Class; window = Get-WindowState $w }
+        if ($name -eq 'explorer') {
+            if ($w.Class -ne 'CabinetWClass') { continue }  # the desktop itself
+            if ($null -eq $folders) { $folders = Get-ExplorerFolders }
+            if (-not $folders.ContainsKey($w.Hwnd)) { continue }
+            $e.kind = 'explorer'; $e.group = "explorer-$($w.Hwnd)"; $e.folder = $folders[$w.Hwnd]
+        }
+        elseif ($name -eq 'Far') {
+            # The title shows the active panel's folder: "{C:\projs} - Far 3.0...."
+            $e.kind = 'far'
+            if ($w.Title -match '\{(.+)\} - Far') { $e.folder = $Matches[1] }
+        }
+        else {
+            $cmd = "$($p.CommandLine)".Trim()
+            $e.args = if ($cmd.StartsWith($exe, 'OrdinalIgnoreCase')) { $cmd.Substring($exe.Length).Trim() }
+                      else { ($cmd -replace '^("[^"]*"|\S+)\s*', '') }
+            # These would start it in the tray, with no window.
+            $e.args = ($e.args -replace '(?<=^|\s)(--start-inactive|--start-minimized|--minimized|--background|/background|-silent|-autostart|--autostart|-os-autostart)(?=\s|$)', '').Trim()
+            $e.risky = $name -in $CommandHosts -or $w.Class -eq 'ConsoleWindowClass' -or
+                       $exe.StartsWith([IO.Path]::GetTempPath(), 'OrdinalIgnoreCase')
+        }
+        $e
+    }
+}
+
 function Invoke-Save {
     Import-VDesk
     if (Test-RestorePending) { Write-Log "save ($Reason): skipped, a restore is waiting or running"; return }
@@ -108,20 +168,22 @@ function Invoke-Save {
     $chrome = foreach ($w in [DesktopRestore.VD]::Windows((Get-ChromeBrowserPids))) {
         if ($w.Class -eq 'Chrome_WidgetWin_1') { Get-WindowState $w }
     }
-    $sessions = @($sessions); $chrome = @($chrome)
-    if ($sessions.Count -eq 0 -and $chrome.Count -eq 0) {
+    # Never let an odd app cost the Chrome and Claude part of the snapshot.
+    $apps = try { Get-AppWindows } catch { Write-Log "save: other apps failed: $($_.Exception.Message)" }
+    $sessions = @($sessions); $chrome = @($chrome); $apps = @($apps | Where-Object { $_ })
+    if ($sessions.Count -eq 0 -and $chrome.Count -eq 0 -and $apps.Count -eq 0) {
         Write-Log 'save: nothing to save, keeping previous snapshots'
         return
     }
     $snap = [ordered]@{
         time = (Get-Date).ToString('o'); desktops = [DesktopRestore.VD]::DesktopCount()
-        claude = $sessions; chrome = $chrome
+        claude = $sessions; chrome = $chrome; apps = $apps
     }
     $file = Join-Path $SnapDir ("snap-{0:yyyyMMdd-HHmmss}.json" -f (Get-Date))
     $snap | ConvertTo-Json -Depth 6 | Set-Content $file -Encoding utf8
     Get-ChildItem $SnapDir -Filter 'snap-*.json' | Sort-Object Name -Descending |
         Select-Object -Skip $KeepSnaps | Remove-Item -Force
-    Write-Log "save ($Reason): $($sessions.Count) Claude sessions, $($chrome.Count) Chrome windows -> $(Split-Path $file -Leaf)"
+    Write-Log "save ($Reason): $($sessions.Count) Claude sessions, $($chrome.Count) Chrome windows, $($apps.Count) other windows -> $(Split-Path $file -Leaf)"
 }
 
 # Waits until a new window appears for the given processes; returns it or $null.
@@ -162,11 +224,11 @@ function Wait-ShellReady {
     }
 }
 
-# Lists what the snapshot holds; returns @{ claude = <chosen sessions>; chrome = <bool> }, or $null for "Not now".
+# Lists what the snapshot holds; returns @{ claude = <chosen sessions>; chrome = <bool>; apps = <chosen windows> }, or $null for "Not now".
 function Show-RestoreDialog($snap, $file) {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     [System.Windows.Forms.Application]::EnableVisualStyles()
-    $claude = @($snap.claude); $chrome = @($snap.chrome)
+    $claude = @($snap.claude); $chrome = @($snap.chrome); $apps = @($snap.apps)
     $live = @(Get-LiveClaudeSessions | ForEach-Object sessionId)
 
     $form = New-Object System.Windows.Forms.Form -Property @{
@@ -178,7 +240,8 @@ function Show-RestoreDialog($snap, $file) {
     [void]$list.Columns.Add('Window', 470); [void]$list.Columns.Add('Desktop', 70); [void]$list.Columns.Add('Folder', 240)
     $gClaude = New-Object System.Windows.Forms.ListViewGroup("Claude Code: $($claude.Count) sessions, each in its own terminal window")
     $gChrome = New-Object System.Windows.Forms.ListViewGroup("Chrome: $($chrome.Count) windows (they come back together)")
-    $list.Groups.AddRange(@($gClaude, $gChrome))
+    $gApps = New-Object System.Windows.Forms.ListViewGroup("Other apps: $($apps.Count) windows (unticked ones would run a command again)")
+    $list.Groups.AddRange(@($gClaude, $gChrome, $gApps))
     $desk = { param($d) if ($null -ne $d -and $d -ge 0) { "$($d + 1)" } else { '?' } }
     foreach ($s in $claude) {
         $running = $live -contains $s.sessionId
@@ -191,15 +254,23 @@ function Show-RestoreDialog($snap, $file) {
     foreach ($c in $chrome) {
         $item = New-Object System.Windows.Forms.ListViewItem(($c.title -replace ' - Google Chrome$', ''), $gChrome)
         [void]$item.SubItems.Add((& $desk $c.desktop)); [void]$item.SubItems.Add('')
-        $item.Tag = 'chrome'; $item.Checked = $true
+        $item.Name = 'chrome'; $item.Checked = $true
         [void]$list.Items.Add($item)
     }
-    # Chrome restores all its windows at once, so its rows are ticked and unticked together.
+    foreach ($a in $apps) {
+        $text = if ($a.kind -eq 'app') { "$($a.name): $($a.window.title)" } else { @{ far = 'FAR'; explorer = 'File Explorer' }[$a.kind] + ": $($a.window.title)" }
+        $item = New-Object System.Windows.Forms.ListViewItem($text, $gApps)
+        [void]$item.SubItems.Add((& $desk $a.window.desktop))
+        [void]$item.SubItems.Add($(if ($a.folder) { $a.folder } elseif ($a.risky) { $a.args } else { '' }))
+        $item.Name = "app-$($a.group)"; $item.Tag = $a; $item.Checked = -not $a.risky
+        [void]$list.Items.Add($item)
+    }
+    # Windows of one program start come back together, so their rows are ticked and unticked together.
     $script:syncing = $false
     $list.add_ItemChecked({ param($sender, $e)
-        if ($script:syncing -or $e.Item.Tag -ne 'chrome') { return }
+        if ($script:syncing -or -not $e.Item.Name) { return }
         $script:syncing = $true
-        foreach ($i in $sender.Items) { if ($i.Tag -eq 'chrome') { $i.Checked = $e.Item.Checked } }
+        foreach ($i in $sender.Items) { if ($i.Name -eq $e.Item.Name) { $i.Checked = $e.Item.Checked } }
         $script:syncing = $false })
 
     $taken = [datetime]::Parse($snap.time).ToString('dddd d. M. HH:mm')
@@ -218,8 +289,9 @@ function Show-RestoreDialog($snap, $file) {
     Import-VDesk
     if ($form.ShowDialog() -ne 'OK') { return $null }
     $checked = @($list.Items | Where-Object Checked)
-    @{ claude = @($checked | Where-Object { $_.Tag -ne 'chrome' } | ForEach-Object Tag)
-       chrome = [bool]($checked | Where-Object { $_.Tag -eq 'chrome' }) }
+    @{ claude = @($checked | Where-Object { -not $_.Name } | ForEach-Object Tag)
+       chrome = [bool]($checked | Where-Object { $_.Name -eq 'chrome' })
+       apps = @($checked | Where-Object { $_.Name -like 'app-*' } | ForEach-Object Tag) }
 }
 
 # Stays running with a hidden window; saves when Windows asks to end the session.
@@ -259,14 +331,16 @@ function Invoke-Restore {
     $file = Select-Snapshot
     if (-not $file) { Write-Log 'restore: no snapshot from before this sign-in'; Write-Warning 'No snapshot to restore.'; return }
     $snap = Get-Content $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+    $snap | Add-Member -Force apps @($snap.apps | Where-Object { $_ })     # older snapshots have none
     if (-not $Snapshot -and -not $Latest -and (Test-Answered $file)) {
         Write-Log "restore: $($file.Name) was already restored"; return
     }
-    Write-Log "restore: from $($file.Name) ($(@($snap.claude).Count) Claude sessions, $(@($snap.chrome).Count) Chrome windows)"
+    Write-Log "restore: from $($file.Name) ($(@($snap.claude).Count) Claude sessions, $(@($snap.chrome).Count) Chrome windows, $($snap.apps.Count) other windows)"
 
     if ($WhatIfPreference) {
         foreach ($s in $snap.claude) { "Claude  desktop $($s.window.desktop + 1)  $($s.name)  [$($s.cwd)]  --resume $($s.sessionId)" }
         foreach ($c in $snap.chrome) { "Chrome  desktop $($c.desktop + 1)  $($c.title)" }
+        foreach ($a in $snap.apps) { "App     desktop $($a.window.desktop + 1)  $($a.window.title)  $($a.exe) $($a.args)$($a.folder)$(if ($a.risky) { '  (only if ticked)' })" }
         return
     }
     $restoring = New-Object System.Threading.Mutex($false, $RestoringName)
@@ -279,8 +353,10 @@ function Restore-Snapshot($snap, $file) {
         if (-not $choice) { Write-Log 'restore: skipped by user'; Set-Content $Marker $file.Name; return }
         $snap.claude = @($choice.claude)
         if (-not $choice.chrome) { $snap.chrome = @() }
-        Write-Log "restore: user chose $($snap.claude.Count) Claude sessions, Chrome: $($choice.chrome)"
+        $snap.apps = @($choice.apps)
+        Write-Log "restore: user chose $($snap.claude.Count) Claude sessions, Chrome: $($choice.chrome), $($snap.apps.Count) other windows"
     }
+    else { $snap.apps = @($snap.apps | Where-Object { -not $_.risky }) }
     Import-VDesk
     Wait-ShellReady
     [DesktopRestore.VD]::EnsureDesktops([int]$snap.desktops)
@@ -305,6 +381,7 @@ function Restore-Snapshot($snap, $file) {
     }
 
     if ($chromeWanted) { Restore-ChromeWindows @($snap.chrome) }
+    if ($snap.apps.Count) { Restore-Apps $snap.apps }
     Set-Content $Marker $file.Name
     Write-Log 'restore: done'
 }
@@ -319,7 +396,13 @@ function Restore-ChromeWindows($saved) {
         Start-Sleep 1
     }
     Start-Sleep 3   # let titles settle as tabs load
-    $cur = [System.Collections.ArrayList]@([DesktopRestore.VD]::Windows((Get-ChromeBrowserPids)) | Where-Object Class -eq 'Chrome_WidgetWin_1')
+    $n = Set-MatchingWindows @([DesktopRestore.VD]::Windows((Get-ChromeBrowserPids)) | Where-Object Class -eq 'Chrome_WidgetWin_1') $saved
+    Write-Log "restore: placed $n of $($saved.Count) Chrome windows"
+}
+
+# Puts open windows where the saved ones were, pairing them up; returns how many it placed.
+function Set-MatchingWindows($open, $saved) {
+    $cur = [System.Collections.ArrayList]@($open)
     $todo = [System.Collections.ArrayList]@($saved)
 
     # 1) Same title (the active tab is restored, so its title usually matches).
@@ -327,14 +410,119 @@ function Restore-ChromeWindows($saved) {
         $m = $cur | Where-Object { $_.Title -eq $s.title } | Select-Object -First 1
         if ($m) { Set-WindowState $m.Hwnd $s; $cur.Remove($m); $todo.Remove($s) }
     }
-    # 2) The rest by nearest saved position. Chrome restores window bounds, so this is usually exact.
+    # 2) The rest by nearest saved position. Chrome and many apps restore window bounds, so this is usually exact.
     foreach ($s in @($todo)) {
         if ($cur.Count -eq 0) { break }
         $m = $cur | Sort-Object { [math]::Abs($_.Left - $s.rect[0]) + [math]::Abs($_.Top - $s.rect[1]) +
                                   [math]::Abs($_.Right - $s.rect[2]) + [math]::Abs($_.Bottom - $s.rect[3]) } | Select-Object -First 1
         Set-WindowState $m.Hwnd $s; $cur.Remove($m); $todo.Remove($s)
     }
-    Write-Log "restore: placed $($saved.Count - $todo.Count) of $($saved.Count) Chrome windows"
+    $saved.Count - $todo.Count
+}
+
+# Start-Process without the execution policy this script was started with, which the new program would inherit.
+function Start-App([string]$exe, [string]$arguments) {
+    $policy = $env:PSExecutionPolicyPreference; $env:PSExecutionPolicyPreference = $null
+    try {
+        $p = @{ FilePath = $exe; PassThru = $true; WorkingDirectory = $env:USERPROFILE }
+        if ($arguments) { $p.ArgumentList = $arguments }
+        Start-Process @p
+    }
+    finally { $env:PSExecutionPolicyPreference = $policy }
+}
+
+# Some apps (Discord, Slack...) move to a new app-<version> folder with each update.
+function Resolve-Exe([string]$exe) {
+    if ($exe -match '^(.+)\\app-[^\\]+\\([^\\]+)$') {
+        $new = Get-ChildItem (Join-Path $Matches[1] "app-*\$($Matches[2])") -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($new) { return $new.FullName }
+    }
+    $exe
+}
+
+function Get-ExePids([string]$exe) {
+    @(Get-Process ([IO.Path]::GetFileNameWithoutExtension($exe)) -ErrorAction SilentlyContinue | Where-Object Path -eq $exe | ForEach-Object Id)
+}
+
+function Restore-ExplorerWindow($a) {
+    $taken = $script:usedWindows
+    $hwnd = (Get-ExplorerFolders).GetEnumerator() | Where-Object { $_.Value -eq $a.folder -and -not $taken.Contains($_.Key) } |
+        Select-Object -First 1 -ExpandProperty Key       # Explorer can reopen its folders itself at sign-in
+    if (-not $hwnd) {
+        $special = $a.folder.StartsWith('::')
+        if (-not $special -and -not (Test-Path -LiteralPath $a.folder)) { Write-Log "restore: folder missing: $($a.folder)"; return }
+        $getPids = { Get-ExePids $a.exe }
+        $known = @([DesktopRestore.VD]::Windows((& $getPids)) | ForEach-Object Hwnd)
+        [void](Start-App $a.exe $(if ($special) { "shell:$($a.folder)" } else { Format-PathArgument $a.folder }))
+        $w = Wait-NewWindow $getPids $known
+        if (-not $w) { Write-Log "restore: no window appeared for File Explorer $($a.folder)"; return }
+        $hwnd = $w.Hwnd
+    }
+    [void]$taken.Add($hwnd)
+    Set-WindowState $hwnd $a.window
+    Write-Log "restore: File Explorer $($a.folder) -> desktop $($a.window.desktop + 1)"
+}
+
+function Restore-Apps($apps) {
+    $script:usedWindows = New-Object 'System.Collections.Generic.HashSet[long]'
+    foreach ($a in $apps | Where-Object kind -eq 'explorer') {
+        try { Restore-ExplorerWindow $a } catch { Write-Log "restore: File Explorer $($a.folder) failed: $($_.Exception.Message)" }
+    }
+
+    # Start what isn't open yet. One group is one process that had one or more windows.
+    $waiting = [System.Collections.ArrayList]@()
+    foreach ($g in $apps | Where-Object kind -ne 'explorer' | Group-Object group) {
+        $a = $g.Group[0]; $saved = @($g.Group | ForEach-Object window)
+        $a.exe = Resolve-Exe $a.exe
+        try {
+            $open = @(Get-OpenWindows $a (Get-ExePids $a.exe))
+            # A FAR window in another folder is not the saved one.
+            if ($a.kind -eq 'far') { $open = @($open | Where-Object Title -eq $a.window.title) }
+            $first = $open | Sort-Object { $_.Title -notin $saved.title } | Select-Object -First 1
+            if ($first) {
+                $open = @($open | Where-Object Pid -eq $first.Pid)
+                foreach ($w in $open) { [void]$script:usedWindows.Add($w.Hwnd) }
+                $n = Set-MatchingWindows $open $saved
+                Write-Log "restore: $($a.name) is already open, placed $n of $($saved.Count) windows"
+                continue
+            }
+            if (-not (Test-Path -LiteralPath $a.exe)) { Write-Log "restore: program missing: $($a.exe)"; continue }
+            $arguments = $a.args
+            if ($a.kind -eq 'far' -and $a.folder -and (Test-Path -LiteralPath $a.folder)) { $arguments = Format-PathArgument $a.folder }
+            $p = Start-App $a.exe $arguments
+            [void]$waiting.Add(@{ app = $a; saved = $saved; procId = $(if ($p) { $p.Id } else { -1 }); since = $null })
+        }
+        catch { Write-Log "restore: could not start $($a.name): $($_.Exception.Message)" }
+    }
+
+    # Place each one once all its windows are there, or 10 seconds after the first.
+    $deadline = (Get-Date).AddSeconds(60)
+    while ($waiting.Count -and (Get-Date) -lt $deadline) {
+        Start-Sleep 1
+        foreach ($g in @($waiting)) {
+            $a = $g.app
+            try {
+                $open = @(Get-OpenWindows $a @($g.procId))
+                # The new process may have handed over to another one of the same program.
+                if (-not $open -and -not (Get-Process -Id $g.procId -ErrorAction SilentlyContinue)) { $open = @(Get-OpenWindows $a (Get-ExePids $a.exe)) }
+                if (-not $open) { continue }
+                if (-not $g.since) { $g.since = Get-Date; continue }      # let it settle for one round
+                if ($open.Count -lt $g.saved.Count -and ((Get-Date) - $g.since).TotalSeconds -lt 10) { continue }
+                foreach ($w in $open) { [void]$script:usedWindows.Add($w.Hwnd) }
+                $n = Set-MatchingWindows $open $g.saved
+                Write-Log "restore: started $($a.name), placed $n of $($g.saved.Count) windows"
+            }
+            catch { Write-Log "restore: could not place $($a.name): $($_.Exception.Message)" }
+            $waiting.Remove($g)
+        }
+    }
+    foreach ($g in $waiting) { Write-Log "restore: no window appeared for $($g.app.name)" }
+}
+
+# Windows of these processes that look like the saved one (not a splash screen) and are not placed yet.
+function Get-OpenWindows($a, $procIds) {
+    [DesktopRestore.VD]::Windows([int[]]@($procIds)) | Where-Object {
+        (Get-ClassStem $_.Class) -eq $a.class -and -not $script:usedWindows.Contains($_.Hwnd) -and [DesktopRestore.VD]::IsAppWindow($_.Hwnd) }
 }
 
 function Invoke-Install {
@@ -350,13 +538,13 @@ sh.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$PSCommandPath
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
                   -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
-        -Description 'Snapshots Chrome windows and Claude Code sessions for desktop-restore.ps1' -Force | Out-Null
+        -Description 'Snapshots open windows and Claude Code sessions for desktop-restore.ps1' -Force | Out-Null
 
     $sh = New-Object -ComObject WScript.Shell
     $lnk = $sh.CreateShortcut($StartupLnk)
     $lnk.TargetPath = 'wscript.exe'
     $lnk.Arguments = "`"$vbs`" -Login"
-    $lnk.Description = 'Restore Chrome windows and Claude Code sessions after a restart'
+    $lnk.Description = 'Restore open windows and Claude Code sessions after a restart'
     $lnk.Save()
     Stop-Watcher
     Start-Process wscript.exe -ArgumentList "`"$vbs`" -Watch"

@@ -210,6 +210,19 @@ namespace DesktopRestore
         // Showing that window a second time works.
         public static void ForceShow(IntPtr hwnd) { ShowWindow(hwnd, 5 /*SW_SHOW*/); }
 
+        [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
+        [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int value, int size);
+
+        // False for tool windows (widgets, overlays) and windows an app keeps hidden from the user.
+        public static bool IsAppWindow(long hwnd)
+        {
+            var h = new IntPtr(hwnd);
+            int cloaked;
+            if (DwmGetWindowAttribute(h, 14 /*DWMWA_CLOAKED*/, out cloaked, 4) != 0) cloaked = 0;
+            return (GetWindowLong(h, -20 /*GWL_EXSTYLE*/) & 0x80 /*WS_EX_TOOLWINDOW*/) == 0
+                && (cloaked & 1 /*DWM_CLOAKED_APP; 2 only means another virtual desktop*/) == 0;
+        }
+
         // Visible, unowned top-level windows of the given process ids (PowerShell passes none as null).
         public static List<WinInfo> Windows(int[] pids)
         {
