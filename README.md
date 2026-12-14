@@ -18,8 +18,9 @@ sign-in it lists what was open and lets you choose what to bring back.
 Consoles, scripts and similar programs are listed but not ticked, because starting them again would repeat whatever
 their command did.
 
-Not covered: apps running as administrator, Microsoft Store apps, and Windows Terminal windows without a Claude Code
-session. With File Explorer tabs, only one tab per window comes back.
+Not covered: apps running as administrator, Microsoft Store apps (on Windows 11 that includes Notepad), sessions in the
+Claude desktop app, and Windows Terminal windows without a Claude Code session. With File Explorer tabs, only one tab
+per window comes back. If Chrome already has a window open, its other windows are not reopened.
 
 ## Requirements
 
@@ -29,10 +30,12 @@ session. With File Explorer tabs, only one tab per window comes back.
 | Windows version | Status |
 |---|---|
 | Windows 10, 2004 to 22H2 | Supported; developed and tested on 22H2 only |
-| Windows 11 | Not tested yet. Virtual desktops are switched off: windows open on the current desktop |
+| Windows 11, 24H2 and later | Supported; tested on build 26300 (26H2) only |
+| Windows 11, 21H2 to 23H2 | Not tested. Virtual desktops are switched off: windows open on the current desktop |
 
 Windows has no public way to move another program's window to a different virtual desktop, so this uses an undocumented
-interface that differs between Windows versions. Support for Windows 11 belongs in `VDesk.cs`; contributions are welcome.
+interface that differs between Windows versions. If a Windows update changes it, windows still come back, but on the
+current desktop. Support for other versions belongs in `VDesk.cs`; contributions are welcome.
 
 Claude Code sessions are found through its internal files in `~/.claude/sessions`, so a Claude Code update can break that part.
 
@@ -59,8 +62,13 @@ first 30 seconds after sign-in, to give Windows time to start.
 
 **To update**, install again the same way. Your snapshots are kept.
 
-The installer copies the program to `%LOCALAPPDATA%\ReopenDesktop` and adds, for your user only, a scheduled task
-(`ReopenDesktop-Save`), a shortcut in your Startup folder, and a hidden background process that saves at shutdown.
+The installer copies the program to `%LOCALAPPDATA%\ReopenDesktop` and adds, for your user only, two scheduled tasks
+(`ReopenDesktop-Save` every 5 minutes, `ReopenDesktop-Login` at sign-in) and a hidden background process that saves at
+shutdown. If Windows refuses the sign-in task, a shortcut in your Startup folder does its job; Windows 11 can take
+minutes to start those.
+
+If Windows cut Chrome off at shutdown, Chrome would only offer to restore its pages. To avoid that, the restore changes
+the "crashed" mark in Chrome's `Preferences` file to "normal" before it starts Chrome.
 
 ## Use
 

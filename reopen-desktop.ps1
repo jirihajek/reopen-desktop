@@ -28,8 +28,9 @@ $LogFile   = Join-Path $Root 'reopen-desktop.log'
 $KeepSnaps = 300                       # about a day of 5-minute snapshots
 $Chrome    = $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA | Where-Object { $_ } |
                  ForEach-Object { "$_\Google\Chrome\Application\chrome.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
-$NoDesktops = 'This Windows version is not supported for virtual desktops (only Windows 10 2004-22H2 is); windows will open on the current desktop.'
+$NoDesktops = 'This Windows version is not supported for virtual desktops (only Windows 10 2004-22H2 and Windows 11 24H2 or later are); windows will open on the current desktop.'
 $TaskName  = 'ReopenDesktop-Save'
+$LoginTask = 'ReopenDesktop-Login'
 $Marker    = Join-Path $Root 'last-restored.txt'   # name of the last snapshot restored or declined
 $RestoringName = 'Local\ReopenDesktopRestoring'  # this mutex exists while a restore is asking or running
 $StartupLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'ReopenDesktop.lnk'
@@ -63,10 +64,34 @@ function Import-VDesk {
 }
 
 # Main Chrome browser processes, leaving out Playwright/automation instances with their own profile dir.
-function Get-ChromeBrowserPids {
+# Only this sign-in's: after a sign-out, Chrome of the old session can still be closing.
+function Get-ChromeBrowserPids([switch]$OtherSessions) {
+    $mine = (Get-Process -Id $PID).SessionId
     @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |
+        Where-Object { ($_.SessionId -ne $mine) -eq [bool]$OtherSessions } |
         Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '--type=|--user-data-dir|--remote-debugging' } |
         ForEach-Object { [int]$_.ProcessId })
+}
+
+function Get-ChromeWindows { @([ReopenDesktop.VD]::Windows((Get-ChromeBrowserPids)) | Where-Object Class -eq 'Chrome_WidgetWin_1') }
+
+# When Windows cuts Chrome off at sign-out, Chrome counts that as a crash: it then ignores --restore-last-session
+# and only offers "Restore pages?". Marks the last exit as normal. Only while Chrome is closed; it rewrites the file.
+function Clear-ChromeCrashFlag([string]$userData = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data')) {
+    $state = (Get-Content (Join-Path $userData 'Local State') -Raw -Encoding UTF8 | ConvertFrom-Json).profile
+    $names = @(@($state.last_active_profiles) + $state.last_used | Where-Object { $_ } | Select-Object -Unique)
+    if (-not $names) { $names = @('Default') }
+    $bytes = [Text.Encoding]::GetEncoding(28591)       # one character per byte, so the rest of the file stays as it is
+    foreach ($name in $names) {
+        $file = Join-Path $userData "$name\Preferences"
+        if (-not (Test-Path -LiteralPath $file)) { continue }
+        $text = [IO.File]::ReadAllText($file, $bytes)
+        $new = $text -replace '("exit_type"\s*:\s*)"Crashed"', '$1"Normal"'
+        if ($new -ceq $text) { continue }
+        [IO.File]::WriteAllText("$file.reopen", $new, $bytes)
+        [IO.File]::Replace("$file.reopen", $file, [NullString]::Value)
+        Write-Log "restore: Chrome ($name) was cut off last time, told it to restore anyway"
+    }
 }
 
 function Get-WtPids { @(Get-Process WindowsTerminal -ErrorAction SilentlyContinue | ForEach-Object Id) }
@@ -76,11 +101,12 @@ function Get-WindowState($w) {
                 rect = @($w.Left, $w.Top, $w.Right, $w.Bottom) }
 }
 
+# Sessions of the Claude desktop app are left out: they belong to that app, not to a terminal.
 function Get-LiveClaudeSessions {
     $claudePids = @(Get-Process claude -ErrorAction SilentlyContinue | ForEach-Object Id)
     foreach ($f in Get-ChildItem (Join-Path $env:USERPROFILE '.claude\sessions\*.json') -ErrorAction SilentlyContinue) {
         try { $s = Get-Content $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { continue }
-        if ($s.kind -eq 'interactive' -and $claudePids -contains $s.pid) { $s }
+        if ($s.kind -eq 'interactive' -and $s.entrypoint -ne 'claude-desktop' -and $claudePids -contains $s.pid) { $s }
     }
 }
 
@@ -391,9 +417,16 @@ function Restore-Snapshot($snap, $file) {
 
     # Chrome first: it takes the longest to bring its windows back.
     $chromeWanted = @($snap.chrome).Count -gt 0
-    if ($chromeWanted -and (Get-ChromeBrowserPids).Count -eq 0) {
+    # Asks for windows, not processes: Chrome can also run in the background without any.
+    if ($chromeWanted -and (Get-ChromeWindows).Count -eq 0) {
         try {
             if (-not $Chrome) { throw 'chrome.exe not found' }
+            # Chrome of the old session still holds the profile until it has closed.
+            $deadline = (Get-Date).AddSeconds(20)
+            while ((Get-Date) -lt $deadline -and (Get-ChromeBrowserPids -OtherSessions).Count) { Start-Sleep 1 }
+            if (-not (Get-ChromeBrowserPids) -and -not (Get-ChromeBrowserPids -OtherSessions)) {
+                try { Clear-ChromeCrashFlag } catch { Write-Log "restore: could not check how Chrome last closed: $($_.Exception.Message)" }
+            }
             Start-Process $Chrome -ArgumentList '--restore-last-session'
             Write-Log 'restore: started Chrome with --restore-last-session'
         }
@@ -423,13 +456,13 @@ function Restore-ChromeWindows($saved) {
     # Wait until Chrome's window count stops changing (or it has them all).
     $deadline = (Get-Date).AddSeconds(90); $last = -1; $stableSince = Get-Date
     while ((Get-Date) -lt $deadline) {
-        $cur = @([ReopenDesktop.VD]::Windows((Get-ChromeBrowserPids)) | Where-Object Class -eq 'Chrome_WidgetWin_1')
+        $cur = Get-ChromeWindows
         if ($cur.Count -ne $last) { $last = $cur.Count; $stableSince = Get-Date }
         if ($cur.Count -ge $saved.Count -or ($cur.Count -gt 0 -and ((Get-Date) - $stableSince).TotalSeconds -ge 10)) { break }
         Start-Sleep 1
     }
     Start-Sleep 3   # let titles settle as tabs load
-    $n = Set-MatchingWindows @([ReopenDesktop.VD]::Windows((Get-ChromeBrowserPids)) | Where-Object Class -eq 'Chrome_WidgetWin_1') $saved
+    $n = Set-MatchingWindows (Get-ChromeWindows) $saved
     Write-Log "restore: placed $n of $($saved.Count) Chrome windows"
 }
 
@@ -600,12 +633,26 @@ sh.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$script"" " & 
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
         -Description 'Snapshots open windows and Claude Code sessions for reopen-desktop.ps1' -Force | Out-Null
 
-    $sh = New-Object -ComObject WScript.Shell
-    $lnk = $sh.CreateShortcut($StartupLnk)
-    $lnk.TargetPath = 'wscript.exe'
-    $lnk.Arguments = "`"$vbs`" -Login"
-    $lnk.Description = 'Restore open windows and Claude Code sessions after a restart'
-    $lnk.Save()
+    # A task, not a Startup shortcut: Windows 11 starts those last, one app at a time, which can take minutes.
+    # Priority 4 is normal; the default for tasks is lower, and restored apps would inherit it.
+    $about = 'Restore open windows and Claude Code sessions after a restart'
+    try {
+        $action   = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbs`" -Login"
+        $trigger  = New-ScheduledTaskTrigger -AtLogOn -User ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4
+        Register-ScheduledTask -TaskName $LoginTask -Action $action -Trigger $trigger -Settings $settings `
+            -Description $about -Force -ErrorAction Stop | Out-Null
+        Remove-Item $StartupLnk -ErrorAction SilentlyContinue      # from older versions; both would ask twice
+    }
+    catch {
+        Write-Log "install: no sign-in task, using the Startup folder: $($_.Exception.Message)"
+        $sh = New-Object -ComObject WScript.Shell
+        $lnk = $sh.CreateShortcut($StartupLnk)
+        $lnk.TargetPath = 'wscript.exe'
+        $lnk.Arguments = "`"$vbs`" -Login"
+        $lnk.Description = $about
+        $lnk.Save()
+    }
     Start-Process wscript.exe -ArgumentList "`"$vbs`" -Watch"
     Start-Process wscript.exe -ArgumentList "`"$vbs`" -Save"
     Write-Host ''
@@ -617,6 +664,7 @@ sh.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$script"" " & 
 
 function Invoke-Uninstall {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $LoginTask -Confirm:$false -ErrorAction SilentlyContinue
     Remove-Item $StartupLnk -ErrorAction SilentlyContinue
     Stop-Watcher
     Remove-Item $AppDir -Recurse -Force -ErrorAction SilentlyContinue

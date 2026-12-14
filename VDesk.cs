@@ -1,7 +1,7 @@
-// Win32 + virtual-desktop helpers for reopen-desktop.ps1 (Windows 10 22H2, build 19045).
+// Win32 + virtual-desktop helpers for reopen-desktop.ps1 (Windows 10 2004-22H2, Windows 11 24H2 and later).
 // Reading a window's desktop uses the documented IVirtualDesktopManager.
 // Listing desktops and moving other processes' windows uses the undocumented
-// IVirtualDesktopManagerInternal (the Windows 10 19041+ layout); Windows 11 changed these GUIDs.
+// IVirtualDesktopManagerInternal, whose GUID and methods differ between Windows 10 and 11.
 // On other builds everything but the desktops works: windows report desktop -1 and stay where they open.
 using System;
 using System.Collections.Generic;
@@ -55,6 +55,28 @@ namespace ReopenDesktop
         [PreserveSig] int GetAdjacentDesktop(IVirtualDesktop from, int direction, out IVirtualDesktop desktop);
         void SwitchDesktop(IVirtualDesktop desktop);
         IVirtualDesktop CreateDesktop();
+    }
+
+    // The same two for Windows 11 24H2 and later (build 26100+). Only the methods up to the last one used are listed.
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("3F07F4BE-B107-441A-AF0F-39D82529072C")]
+    interface IVirtualDesktop11
+    {
+        bool IsViewVisible(IApplicationView view);
+        Guid GetId();
+    }
+
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("53F5CA0B-158F-4124-900C-057158060B27")]
+    interface IVirtualDesktopManagerInternal11
+    {
+        int GetCount();
+        void MoveViewToDesktop(IApplicationView view, IVirtualDesktop11 desktop);
+        bool CanViewMoveDesktops(IApplicationView view);
+        IVirtualDesktop11 GetCurrentDesktop();
+        void GetDesktops(out IObjectArray desktops);
+        [PreserveSig] int GetAdjacentDesktop(IVirtualDesktop11 from, int direction, out IVirtualDesktop11 desktop);
+        void SwitchDesktop(IVirtualDesktop11 desktop);
+        void SwitchDesktopAndMoveForegroundView(IVirtualDesktop11 desktop);
+        IVirtualDesktop11 CreateDesktop();
     }
 
     [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("A5CD92FF-29BE-454C-8D04-D82879FB3F1B")]
@@ -119,78 +141,148 @@ namespace ReopenDesktop
         static readonly Guid CLSID_VDM = new Guid("AA509086-5CA9-4C25-8F95-589D3C07B48A");
 
         // Decided by build, not by trying: a call can also fail just because Explorer isn't ready yet.
-        public static readonly bool DesktopsSupported = Environment.OSVersion.Version.Build >= 19041
-                                                     && Environment.OSVersion.Version.Build <= 19045;
+        // Windows 11 updates can change the GUIDs, so there they must also be registered. If they ever change,
+        // only the desktops stop working, not the whole save.
+        static readonly int Build = Environment.OSVersion.Version.Build;
+        static readonly bool Win11 = Build >= 26100;
+        public static readonly bool DesktopsSupported = Win11
+            ? IsRegistered(typeof(IVirtualDesktopManagerInternal11)) && IsRegistered(typeof(IVirtualDesktop11))
+            : Build >= 19041 && Build <= 19045;
 
-        static IVirtualDesktopManagerInternal _internal;
+        static bool IsRegistered(Type t)
+        {
+            using (var k = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey("Interface\\" + t.GUID.ToString("B"))) return k != null;
+        }
+
+        static IVirtualDesktopManagerInternal _internal;       // Windows 10
+        static IVirtualDesktopManagerInternal11 _internal11;   // Windows 11
         static IApplicationViewCollection _views;
         static IVirtualDesktopManager _public;
 
+        // Explorer hosts the virtual desktops. When it restarts (Windows can do that right after sign-in) every
+        // cached COM object is dead, so connect again and repeat the call, waiting up to waitSec for Explorer.
+        static T WithExplorer<T>(int waitSec, Func<T> call)
+        {
+            var until = DateTime.UtcNow.AddSeconds(waitSec);
+            for (int attempt = 0; ; attempt++)
+            {
+                try { return call(); }
+                catch (Exception e)
+                {
+                    if (!IsExplorerGone(e) || (attempt > 0 && DateTime.UtcNow >= until)) throw;
+                    Reset();
+                    if (attempt > 0) System.Threading.Thread.Sleep(500);
+                }
+            }
+        }
+
+        static bool IsExplorerGone(Exception e)
+        {
+            switch ((uint)Marshal.GetHRForException(e))
+            {
+                case 0x800706BA:    // RPC server unavailable
+                case 0x800706BE:    // RPC call failed
+                case 0x80010007:    // RPC_E_SERVER_DIED
+                case 0x80010012:    // RPC_E_SERVER_DIED_DNE
+                case 0x80010108:    // RPC_E_DISCONNECTED
+                case 0x800401FD:    // CO_E_OBJNOTCONNECTED
+                case 0x80040154:    // class not registered: Explorer is still starting
+                case 0x80080005:    // server execution failed: the same
+                    return true;
+            }
+            return false;
+        }
+
         // Drop cached COM objects; they stop working when Explorer restarts.
-        public static void Reset() { _internal = null; _views = null; _public = null; }
+        public static void Reset() { _internal = null; _internal11 = null; _views = null; _public = null; }
 
         static void Init()
         {
-            if (_internal != null) return;
+            if (_public != null) return;       // set last, so a failed Init is tried again
             var shell = (IServiceProvider10)Activator.CreateInstance(Type.GetTypeFromCLSID(CLSID_ImmersiveShell));
-            Guid s = CLSID_VDMInternal, i = typeof(IVirtualDesktopManagerInternal).GUID;
-            _internal = (IVirtualDesktopManagerInternal)shell.QueryService(ref s, ref i);
+            Guid s = CLSID_VDMInternal;
+            Guid i = Win11 ? typeof(IVirtualDesktopManagerInternal11).GUID : typeof(IVirtualDesktopManagerInternal).GUID;
+            object m = shell.QueryService(ref s, ref i);
+            if (Win11) _internal11 = (IVirtualDesktopManagerInternal11)m; else _internal = (IVirtualDesktopManagerInternal)m;
             Guid v = typeof(IApplicationViewCollection).GUID;
             _views = (IApplicationViewCollection)shell.QueryService(ref v, ref v);
             _public = (IVirtualDesktopManager)Activator.CreateInstance(Type.GetTypeFromCLSID(CLSID_VDM));
         }
 
-        static List<IVirtualDesktop> Desktops()
+        // Each is an IVirtualDesktop on Windows 10, an IVirtualDesktop11 on Windows 11.
+        static List<object> Desktops()
         {
             Init();
-            IObjectArray arr; _internal.GetDesktops(out arr);
+            IObjectArray arr;
+            if (Win11) _internal11.GetDesktops(out arr); else _internal.GetDesktops(out arr);
             int n; arr.GetCount(out n);
-            var list = new List<IVirtualDesktop>();
-            Guid iid = typeof(IVirtualDesktop).GUID;
-            for (int k = 0; k < n; k++) { object o; arr.GetAt(k, ref iid, out o); list.Add((IVirtualDesktop)o); }
+            var list = new List<object>();
+            Guid iid = Win11 ? typeof(IVirtualDesktop11).GUID : typeof(IVirtualDesktop).GUID;
+            for (int k = 0; k < n; k++) { object o; arr.GetAt(k, ref iid, out o); list.Add(o); }
             return list;
         }
 
-        public static int DesktopCount() { return DesktopsSupported ? Desktops().Count : 1; }
+        static Guid IdOf(object desktop)
+        {
+            return Win11 ? ((IVirtualDesktop11)desktop).GetId() : ((IVirtualDesktop)desktop).GetId();
+        }
+
+        public static int DesktopCount() { return DesktopsSupported ? WithExplorer(10, () => Desktops().Count) : 1; }
 
         public static int CurrentDesktop()
         {
             if (!DesktopsSupported) return -1;
             Init();
-            Guid cur = _internal.GetCurrentDesktop().GetId();
+            Guid cur = Win11 ? _internal11.GetCurrentDesktop().GetId() : _internal.GetCurrentDesktop().GetId();
             var d = Desktops();
-            for (int k = 0; k < d.Count; k++) if (d[k].GetId() == cur) return k;
+            for (int k = 0; k < d.Count; k++) if (IdOf(d[k]) == cur) return k;
             return -1;
         }
 
         public static void EnsureDesktops(int count)
         {
             if (!DesktopsSupported) return;
-            Init();
-            while (Desktops().Count < count) _internal.CreateDesktop();
+            WithExplorer(60, () =>
+            {
+                while (Desktops().Count < count) { if (Win11) _internal11.CreateDesktop(); else _internal.CreateDesktop(); }
+                return true;
+            });
         }
 
         // 0-based desktop index of a window, or -1 if unknown (e.g. pinned or not a desktop window).
         public static int DesktopOf(IntPtr hwnd)
         {
             if (!DesktopsSupported) return -1;
+            try { return WithExplorer(0, () => FindDesktopOf(hwnd)); }
+            catch (Exception e) { if (IsExplorerGone(e)) return -1; throw; }   // listing windows works without Explorer
+        }
+
+        static int FindDesktopOf(IntPtr hwnd)
+        {
             Init();
             Guid id;
-            try { id = _public.GetWindowDesktopId(hwnd); } catch { return -1; }
+            try { id = _public.GetWindowDesktopId(hwnd); }
+            catch (Exception e) { if (IsExplorerGone(e)) throw; return -1; }
             var d = Desktops();
-            for (int k = 0; k < d.Count; k++) if (d[k].GetId() == id) return k;
+            for (int k = 0; k < d.Count; k++) if (IdOf(d[k]) == id) return k;
             return -1;
         }
 
         public static bool MoveToDesktop(IntPtr hwnd, int index)
         {
             if (!DesktopsSupported) return false;
+            return WithExplorer(30, () => TryMoveToDesktop(hwnd, index));
+        }
+
+        static bool TryMoveToDesktop(IntPtr hwnd, int index)
+        {
             Init();
             var d = Desktops();
             if (index < 0 || index >= d.Count) return false;
             IApplicationView view;
             if (_views.GetViewForHwnd(hwnd, out view) != 0 || view == null) return false;
-            _internal.MoveViewToDesktop(view, d[index]);
+            if (Win11) _internal11.MoveViewToDesktop(view, (IVirtualDesktop11)d[index]);
+            else _internal.MoveViewToDesktop(view, (IVirtualDesktop)d[index]);
             return true;
         }
 
