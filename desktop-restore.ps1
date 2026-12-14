@@ -25,7 +25,9 @@ $Root      = Join-Path $env:LOCALAPPDATA 'DesktopRestore'
 $SnapDir   = Join-Path $Root 'snapshots'
 $LogFile   = Join-Path $Root 'desktop-restore.log'
 $KeepSnaps = 300                       # about a day of 5-minute snapshots
-$Chrome    = "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe"
+$Chrome    = $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA | Where-Object { $_ } |
+                 ForEach-Object { "$_\Google\Chrome\Application\chrome.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+$NoDesktops = 'This Windows version is not supported for virtual desktops (only Windows 10 2004-22H2 is); windows will open on the current desktop.'
 $TaskName  = 'DesktopRestore-Save'
 $Marker    = Join-Path $Root 'last-restored.txt'   # name of the last snapshot restored or declined
 $RestoringName = 'Local\DesktopRestoreRestoring'  # this mutex exists while a restore is asking or running
@@ -53,7 +55,8 @@ function Import-VDesk {
         # Compile to a new name: a loaded DLL can be locked by a running save.
         $dll = Join-Path $Root ("VDesk-{0:yyyyMMddHHmmss}.dll" -f (Get-Date))
         Add-Type -Path $src -OutputAssembly $dll -OutputType Library -ReferencedAssemblies System.Windows.Forms
-        Copy-Item $dll (Join-Path $Root 'VDesk.dll') -Force -ErrorAction SilentlyContinue
+        # Fails while a watcher has the old one loaded (-ErrorAction doesn't cover that); the new name works until then.
+        try { Copy-Item $dll (Join-Path $Root 'VDesk.dll') -Force } catch { }
     }
     Add-Type -Path $dll
 }
@@ -112,6 +115,18 @@ function Get-ClassStem([string]$class) { [regex]::Match($class, '^[A-Za-z_]*').V
 # A trailing backslash would escape the closing quote.
 function Format-PathArgument([string]$path) { '"' + ($path -replace '\\$', '\\') + '"' }
 
+# Command lines can hold passwords, so snapshots keep them encrypted for this Windows user (DPAPI).
+function Protect-Text([string]$text) {
+    if (-not $text) { return '' }
+    Add-Type -AssemblyName System.Security
+    [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($text), $null, 'CurrentUser'))
+}
+function Unprotect-Text([string]$text) {
+    if (-not $text) { return '' }
+    Add-Type -AssemblyName System.Security
+    [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($text), $null, 'CurrentUser'))
+}
+
 # Windows of everything except Chrome and Windows Terminal. Windows with the same "group" come back together.
 function Get-AppWindows {
     $procs = @{}
@@ -147,6 +162,8 @@ function Get-AppWindows {
             $e.args = ($e.args -replace '(?<=^|\s)(--start-inactive|--start-minimized|--minimized|--background|/background|-silent|-autostart|--autostart|-os-autostart)(?=\s|$)', '').Trim()
             $e.risky = $name -in $CommandHosts -or $w.Class -eq 'ConsoleWindowClass' -or
                        $exe.StartsWith([IO.Path]::GetTempPath(), 'OrdinalIgnoreCase')
+            $e.protectedArgs = Protect-Text $e.args
+            $e.Remove('args')
         }
         $e
     }
@@ -332,6 +349,11 @@ function Invoke-Restore {
     if (-not $file) { Write-Log 'restore: no snapshot from before this sign-in'; Write-Warning 'No snapshot to restore.'; return }
     $snap = Get-Content $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
     $snap | Add-Member -Force apps @($snap.apps | Where-Object { $_ })     # older snapshots have none
+    foreach ($a in $snap.apps) {
+        if ($null -eq $a.protectedArgs) { continue }        # FAR, File Explorer, and older snapshots with plain args
+        $text = try { Unprotect-Text $a.protectedArgs } catch { Write-Log "restore: can't read the arguments of $($a.name), starting it without"; '' }
+        $a | Add-Member -Force args $text
+    }
     if (-not $Snapshot -and -not $Latest -and (Test-Answered $file)) {
         Write-Log "restore: $($file.Name) was already restored"; return
     }
@@ -359,13 +381,18 @@ function Restore-Snapshot($snap, $file) {
     else { $snap.apps = @($snap.apps | Where-Object { -not $_.risky }) }
     Import-VDesk
     Wait-ShellReady
+    if (-not [DesktopRestore.VD]::DesktopsSupported) { Write-Log "restore: $NoDesktops" }
     [DesktopRestore.VD]::EnsureDesktops([int]$snap.desktops)
 
     # Chrome first: it takes the longest to bring its windows back.
     $chromeWanted = @($snap.chrome).Count -gt 0
     if ($chromeWanted -and (Get-ChromeBrowserPids).Count -eq 0) {
-        Start-Process $Chrome -ArgumentList '--restore-last-session'
-        Write-Log 'restore: started Chrome with --restore-last-session'
+        try {
+            if (-not $Chrome) { throw 'chrome.exe not found' }
+            Start-Process $Chrome -ArgumentList '--restore-last-session'
+            Write-Log 'restore: started Chrome with --restore-last-session'
+        }
+        catch { $chromeWanted = $false; Write-Log "restore: could not start Chrome: $($_.Exception.Message)" }
     }
 
     # Claude Code sessions, one Windows Terminal window each.
@@ -374,7 +401,8 @@ function Restore-Snapshot($snap, $file) {
         if ($live -contains $s.sessionId) { Write-Log "restore: $($s.name) is already running"; continue }
         if (-not (Test-Path $s.cwd)) { Write-Log "restore: folder missing for $($s.name): $($s.cwd)"; continue }
         $known = @([DesktopRestore.VD]::Windows((Get-WtPids)) | ForEach-Object Hwnd)
-        Start-Process wt.exe -ArgumentList "-w new -d `"$($s.cwd)`" cmd /k claude --resume $($s.sessionId)"
+        try { Start-Process wt.exe -ArgumentList "-w new -d `"$($s.cwd)`" cmd /k claude --resume $($s.sessionId)" }
+        catch { Write-Log "restore: could not start Windows Terminal for $($s.name): $($_.Exception.Message)"; continue }
         $w = Wait-NewWindow { Get-WtPids } $known
         if ($w) { Set-WindowState $w.Hwnd $s.window; Write-Log "restore: Claude $($s.name) -> desktop $($s.window.desktop + 1)" }
         else { Write-Log "restore: no window appeared for Claude $($s.name)" }
@@ -469,15 +497,17 @@ function Restore-Apps($apps) {
         try { Restore-ExplorerWindow $a } catch { Write-Log "restore: File Explorer $($a.folder) failed: $($_.Exception.Message)" }
     }
 
-    # Start what isn't open yet. One group is one process that had one or more windows.
-    $waiting = [System.Collections.ArrayList]@()
-    foreach ($g in $apps | Where-Object kind -ne 'explorer' | Group-Object group) {
+    # One group is one process that had one or more windows. Place all that are already open before starting
+    # anything, so that a window started for one group is never taken for another's.
+    $groups = @($apps | Where-Object kind -ne 'explorer' | Group-Object group)
+    foreach ($g in $groups) { $g.Group[0].exe = Resolve-Exe $g.Group[0].exe }
+    $exes = @($groups | ForEach-Object { $_.Group[0].exe })
+    $toStart = foreach ($g in $groups) {
         $a = $g.Group[0]; $saved = @($g.Group | ForEach-Object window)
-        $a.exe = Resolve-Exe $a.exe
         try {
             $open = @(Get-OpenWindows $a (Get-ExePids $a.exe))
-            # A FAR window in another folder is not the saved one.
-            if ($a.kind -eq 'far') { $open = @($open | Where-Object Title -eq $a.window.title) }
+            # A FAR window in another folder is not the saved one, nor is another document of a program that ran more than once.
+            if ($a.kind -eq 'far' -or @($exes -eq $a.exe).Count -gt 1) { $open = @($open | Where-Object Title -eq $a.window.title) }
             $first = $open | Sort-Object { $_.Title -notin $saved.title } | Select-Object -First 1
             if ($first) {
                 $open = @($open | Where-Object Pid -eq $first.Pid)
@@ -486,11 +516,21 @@ function Restore-Apps($apps) {
                 Write-Log "restore: $($a.name) is already open, placed $n of $($saved.Count) windows"
                 continue
             }
+        }
+        catch { Write-Log "restore: could not place $($a.name): $($_.Exception.Message)"; continue }
+        @{ app = $a; saved = $saved; procId = -1; since = $null }
+    }
+
+    $waiting = [System.Collections.ArrayList]@()
+    foreach ($g in $toStart) {
+        $a = $g.app
+        try {
             if (-not (Test-Path -LiteralPath $a.exe)) { Write-Log "restore: program missing: $($a.exe)"; continue }
             $arguments = $a.args
             if ($a.kind -eq 'far' -and $a.folder -and (Test-Path -LiteralPath $a.folder)) { $arguments = Format-PathArgument $a.folder }
             $p = Start-App $a.exe $arguments
-            [void]$waiting.Add(@{ app = $a; saved = $saved; procId = $(if ($p) { $p.Id } else { -1 }); since = $null })
+            if ($p) { $g.procId = $p.Id }
+            [void]$waiting.Add($g)
         }
         catch { Write-Log "restore: could not start $($a.name): $($_.Exception.Message)" }
     }
@@ -504,7 +544,9 @@ function Restore-Apps($apps) {
             try {
                 $open = @(Get-OpenWindows $a @($g.procId))
                 # The new process may have handed over to another one of the same program.
-                if (-not $open -and -not (Get-Process -Id $g.procId -ErrorAction SilentlyContinue)) { $open = @(Get-OpenWindows $a (Get-ExePids $a.exe)) }
+                if (-not $open -and -not (Get-Process -Id $g.procId -ErrorAction SilentlyContinue)) {
+                    $open = @(Get-OpenWindows $a @(Get-ExePids $a.exe | Where-Object { $_ -notin $waiting.procId }))
+                }
                 if (-not $open) { continue }
                 if (-not $g.since) { $g.since = Get-Date; continue }      # let it settle for one round
                 if ($open.Count -lt $g.saved.Count -and ((Get-Date) - $g.since).TotalSeconds -lt 10) { continue }
@@ -547,10 +589,12 @@ sh.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$PSCommandPath
     $lnk.Description = 'Restore open windows and Claude Code sessions after a restart'
     $lnk.Save()
     Stop-Watcher
+    Import-VDesk      # while no watcher locks the DLL
     Start-Process wscript.exe -ArgumentList "`"$vbs`" -Watch"
     Write-Host "Installed: task '$TaskName' saves every 5 minutes; a watcher (started now and at every sign-in)"
     Write-Host "saves when Windows restarts or shuts down; '$StartupLnk' offers the restore at sign-in."
     Write-Host "Snapshots and log: $Root"
+    if (-not [DesktopRestore.VD]::DesktopsSupported) { Write-Warning $NoDesktops }
 }
 
 function Invoke-Uninstall {

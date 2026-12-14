@@ -2,6 +2,7 @@
 // Reading a window's desktop uses the documented IVirtualDesktopManager.
 // Listing desktops and moving other processes' windows uses the undocumented
 // IVirtualDesktopManagerInternal (the Windows 10 19041+ layout); Windows 11 changed these GUIDs.
+// On other builds everything but the desktops works: windows report desktop -1 and stay where they open.
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -117,6 +118,10 @@ namespace DesktopRestore
         static readonly Guid CLSID_VDMInternal = new Guid("C5E0CDCA-7B6E-41B2-9FC4-D93975CC467B");
         static readonly Guid CLSID_VDM = new Guid("AA509086-5CA9-4C25-8F95-589D3C07B48A");
 
+        // Decided by build, not by trying: a call can also fail just because Explorer isn't ready yet.
+        public static readonly bool DesktopsSupported = Environment.OSVersion.Version.Build >= 19041
+                                                     && Environment.OSVersion.Version.Build <= 19045;
+
         static IVirtualDesktopManagerInternal _internal;
         static IApplicationViewCollection _views;
         static IVirtualDesktopManager _public;
@@ -146,10 +151,11 @@ namespace DesktopRestore
             return list;
         }
 
-        public static int DesktopCount() { return Desktops().Count; }
+        public static int DesktopCount() { return DesktopsSupported ? Desktops().Count : 1; }
 
         public static int CurrentDesktop()
         {
+            if (!DesktopsSupported) return -1;
             Init();
             Guid cur = _internal.GetCurrentDesktop().GetId();
             var d = Desktops();
@@ -159,6 +165,7 @@ namespace DesktopRestore
 
         public static void EnsureDesktops(int count)
         {
+            if (!DesktopsSupported) return;
             Init();
             while (Desktops().Count < count) _internal.CreateDesktop();
         }
@@ -166,6 +173,7 @@ namespace DesktopRestore
         // 0-based desktop index of a window, or -1 if unknown (e.g. pinned or not a desktop window).
         public static int DesktopOf(IntPtr hwnd)
         {
+            if (!DesktopsSupported) return -1;
             Init();
             Guid id;
             try { id = _public.GetWindowDesktopId(hwnd); } catch { return -1; }
@@ -176,6 +184,7 @@ namespace DesktopRestore
 
         public static bool MoveToDesktop(IntPtr hwnd, int index)
         {
+            if (!DesktopsSupported) return false;
             Init();
             var d = Desktops();
             if (index < 0 || index >= d.Count) return false;
