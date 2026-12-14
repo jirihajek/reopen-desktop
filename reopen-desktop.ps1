@@ -5,14 +5,14 @@
   Not covered: apps running as administrator, Windows Store apps, and other Windows Terminal windows.
 
 .EXAMPLE
-  desktop-restore.ps1 -Save                 # take a snapshot now (a scheduled task does this every 5 minutes)
-  desktop-restore.ps1 -Restore              # ask, then restore the newest snapshot from before this sign-in
-  desktop-restore.ps1 -Restore -Latest      # the same with the newest snapshot, even one taken after sign-in
-  desktop-restore.ps1 -Restore -Yes         # restore without asking
-  desktop-restore.ps1 -Restore -WhatIf      # list what would be restored
-  desktop-restore.ps1 -Watch                # stay running and save when Windows restarts, shuts down or signs out
-  desktop-restore.ps1 -Login                # what runs at sign-in: -Restore in the background, then -Watch
-  desktop-restore.ps1 -Install / -Uninstall # set up / remove all of the above
+  reopen-desktop.ps1 -Save                 # take a snapshot now (a scheduled task does this every 5 minutes)
+  reopen-desktop.ps1 -Restore              # ask, then restore the newest snapshot from before this sign-in
+  reopen-desktop.ps1 -Restore -Latest      # the same with the newest snapshot, even one taken after sign-in
+  reopen-desktop.ps1 -Restore -Yes         # restore without asking
+  reopen-desktop.ps1 -Restore -WhatIf      # list what would be restored
+  reopen-desktop.ps1 -Watch                # stay running and save when Windows restarts, shuts down or signs out
+  reopen-desktop.ps1 -Login                # what runs at sign-in: -Restore in the background, then -Watch
+  reopen-desktop.ps1 -Install / -Uninstall # set up (or update) / remove all of the above
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -21,17 +21,18 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$Root      = Join-Path $env:LOCALAPPDATA 'DesktopRestore'
+$Root      = Join-Path $env:LOCALAPPDATA 'ReopenDesktop'
+$AppDir    = Join-Path $Root 'app'     # -Install copies the program here
 $SnapDir   = Join-Path $Root 'snapshots'
-$LogFile   = Join-Path $Root 'desktop-restore.log'
+$LogFile   = Join-Path $Root 'reopen-desktop.log'
 $KeepSnaps = 300                       # about a day of 5-minute snapshots
 $Chrome    = $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA | Where-Object { $_ } |
                  ForEach-Object { "$_\Google\Chrome\Application\chrome.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
 $NoDesktops = 'This Windows version is not supported for virtual desktops (only Windows 10 2004-22H2 is); windows will open on the current desktop.'
-$TaskName  = 'DesktopRestore-Save'
+$TaskName  = 'ReopenDesktop-Save'
 $Marker    = Join-Path $Root 'last-restored.txt'   # name of the last snapshot restored or declined
-$RestoringName = 'Local\DesktopRestoreRestoring'  # this mutex exists while a restore is asking or running
-$StartupLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'DesktopRestore.lnk'
+$RestoringName = 'Local\ReopenDesktopRestoring'  # this mutex exists while a restore is asking or running
+$StartupLnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'ReopenDesktop.lnk'
 New-Item -ItemType Directory -Force $SnapDir -WhatIf:$false | Out-Null
 
 function Write-Log([string]$msg) {
@@ -46,7 +47,7 @@ function Write-Log([string]$msg) {
 
 # Compile the helper once into a DLL; recompile when VDesk.cs changes.
 function Import-VDesk {
-    if ('DesktopRestore.VD' -as [type]) { return }
+    if ('ReopenDesktop.VD' -as [type]) { return }
     # Leftovers from recompiles while a running watcher held VDesk.dll; locked ones stay until it exits.
     Get-ChildItem $Root -Filter 'VDesk-*.dll' | Remove-Item -ErrorAction SilentlyContinue
     $src = Join-Path $PSScriptRoot 'VDesk.cs'
@@ -89,7 +90,7 @@ function Test-RestorePending {
     $m = $null
     if ([System.Threading.Mutex]::TryOpenExisting($RestoringName, [ref]$m)) { $m.Dispose(); return $true }
     # Right after sign-in the restore may not have started yet.
-    if (((Get-Date) - [DesktopRestore.VD]::SignInTime()).TotalMinutes -ge 3) { return $false }
+    if (((Get-Date) - [ReopenDesktop.VD]::SignInTime()).TotalMinutes -ge 3) { return $false }
     $file = Select-Snapshot
     [bool]$file -and -not (Test-Answered $file)
 }
@@ -132,14 +133,14 @@ function Get-AppWindows {
     $procs = @{}
     foreach ($p in Get-CimInstance Win32_Process) { $procs[[int]$p.ProcessId] = $p }
     $folders = $null
-    foreach ($w in [DesktopRestore.VD]::Windows([int[]]@($procs.Keys))) {
+    foreach ($w in [ReopenDesktop.VD]::Windows([int[]]@($procs.Keys))) {
         $p = $procs[$w.Pid]; $exe = $p.ExecutablePath
         if (-not $exe -or $w.Pid -eq $PID) { continue }     # no path: runs as administrator
         $name = [IO.Path]::GetFileNameWithoutExtension($exe)
         if ($name -in 'chrome', 'WindowsTerminal' -or $exe -match '\\(WindowsApps|SystemApps)\\' -or
             $w.Class -in 'ApplicationFrameWindow', 'Windows.UI.Core.CoreWindow' -or
-            $p.CommandLine -match '--remote-debugging|--enable-automation|desktop-restore\.ps1' -or
-            $w.Right -le $w.Left -or $w.Bottom -le $w.Top -or -not [DesktopRestore.VD]::IsAppWindow($w.Hwnd)) { continue }
+            $p.CommandLine -match '--remote-debugging|--enable-automation|reopen-desktop\.ps1' -or
+            $w.Right -le $w.Left -or $w.Bottom -le $w.Top -or -not [ReopenDesktop.VD]::IsAppWindow($w.Hwnd)) { continue }
 
         $e = [ordered]@{ kind = 'app'; group = "$($w.Pid)"; name = $name; exe = $exe; args = ''; folder = ''; risky = $false
                          class = Get-ClassStem $w.Class; window = Get-WindowState $w }
@@ -172,17 +173,17 @@ function Get-AppWindows {
 function Invoke-Save {
     Import-VDesk
     if (Test-RestorePending) { Write-Log "save ($Reason): skipped, a restore is waiting or running"; return }
-    [DesktopRestore.VD]::Reset()
+    [ReopenDesktop.VD]::Reset()
     $wtWindows = @{}
-    foreach ($w in [DesktopRestore.VD]::Windows((Get-WtPids))) { $wtWindows[$w.Hwnd] = $w }
+    foreach ($w in [ReopenDesktop.VD]::Windows((Get-WtPids))) { $wtWindows[$w.Hwnd] = $w }
 
     $sessions = foreach ($s in Get-LiveClaudeSessions) {
-        $hwnd = [DesktopRestore.VD]::TerminalWindowOf($s.pid)
+        $hwnd = [ReopenDesktop.VD]::TerminalWindowOf($s.pid)
         $entry = [ordered]@{ sessionId = $s.sessionId; cwd = $s.cwd; name = $s.name }
         if ($wtWindows.ContainsKey($hwnd)) { $entry.window = Get-WindowState $wtWindows[$hwnd] }
         $entry
     }
-    $chrome = foreach ($w in [DesktopRestore.VD]::Windows((Get-ChromeBrowserPids))) {
+    $chrome = foreach ($w in [ReopenDesktop.VD]::Windows((Get-ChromeBrowserPids))) {
         if ($w.Class -eq 'Chrome_WidgetWin_1') { Get-WindowState $w }
     }
     # Never let an odd app cost the Chrome and Claude part of the snapshot.
@@ -193,7 +194,7 @@ function Invoke-Save {
         return
     }
     $snap = [ordered]@{
-        time = (Get-Date).ToString('o'); desktops = [DesktopRestore.VD]::DesktopCount()
+        time = (Get-Date).ToString('o'); desktops = [ReopenDesktop.VD]::DesktopCount()
         claude = $sessions; chrome = $chrome; apps = $apps
     }
     $file = Join-Path $SnapDir ("snap-{0:yyyyMMdd-HHmmss}.json" -f (Get-Date))
@@ -208,7 +209,7 @@ function Wait-NewWindow([scriptblock]$getPids, [long[]]$known, [int]$timeoutSec 
     $deadline = (Get-Date).AddSeconds($timeoutSec)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 500
-        $new = [DesktopRestore.VD]::Windows((& $getPids)) | Where-Object { $known -notcontains $_.Hwnd } | Select-Object -First 1
+        $new = [ReopenDesktop.VD]::Windows((& $getPids)) | Where-Object { $known -notcontains $_.Hwnd } | Select-Object -First 1
         if ($new) { return $new }
     }
     $null
@@ -218,8 +219,8 @@ function Set-WindowState([long]$hwnd, $state) {
     if ($null -eq $state) { return }
     $h = [IntPtr]$hwnd
     $r = $state.rect
-    [DesktopRestore.VD]::Place($h, $r[0], $r[1], $r[2], $r[3], $state.showCmd, [bool]$state.restoreMax)
-    if ($state.desktop -ge 0) { [void][DesktopRestore.VD]::MoveToDesktop($h, $state.desktop) }
+    [ReopenDesktop.VD]::Place($h, $r[0], $r[1], $r[2], $r[3], $state.showCmd, [bool]$state.restoreMax)
+    if ($state.desktop -ge 0) { [void][ReopenDesktop.VD]::MoveToDesktop($h, $state.desktop) }
 }
 
 function Select-Snapshot {
@@ -227,13 +228,13 @@ function Select-Snapshot {
     $snaps = Get-ChildItem $SnapDir -Filter 'snap-*.json' | Sort-Object Name -Descending
     if ($Latest) { return $snaps | Select-Object -First 1 }
     Import-VDesk
-    $signIn = [DesktopRestore.VD]::SignInTime()
+    $signIn = [ReopenDesktop.VD]::SignInTime()
     $snaps | Where-Object { $_.LastWriteTime -lt $signIn } | Select-Object -First 1
 }
 
 # Right after sign-in, give Explorer and the virtual-desktop service time to start.
 function Wait-ShellReady {
-    $signIn = [DesktopRestore.VD]::SignInTime()
+    $signIn = [ReopenDesktop.VD]::SignInTime()
     $deadline = (Get-Date).AddMinutes(2)
     while ((Get-Date) -lt $deadline -and
            (-not (Get-Process explorer -ErrorAction SilentlyContinue) -or ((Get-Date) - $signIn).TotalSeconds -lt 30)) {
@@ -301,7 +302,7 @@ function Show-RestoreDialog($snap, $file) {
     $buttons.Controls.AddRange(@($ok, $no))
     $form.Controls.AddRange(@($list, $header, $buttons))   # Fill first, so the edges dock around it
     $form.AcceptButton = $ok; $form.CancelButton = $no
-    $form.add_Shown({ [DesktopRestore.VD]::ForceShow($form.Handle); $form.Activate(); $ok.Focus() })
+    $form.add_Shown({ [ReopenDesktop.VD]::ForceShow($form.Handle); $form.Activate(); $ok.Focus() })
 
     Import-VDesk
     if ($form.ShowDialog() -ne 'OK') { return $null }
@@ -313,7 +314,7 @@ function Show-RestoreDialog($snap, $file) {
 
 # Stays running with a hidden window; saves when Windows asks to end the session.
 function Start-Watcher {
-    $mutex = New-Object System.Threading.Mutex($false, 'Local\DesktopRestoreWatcher')
+    $mutex = New-Object System.Threading.Mutex($false, 'Local\ReopenDesktopWatcher')
     if (-not $mutex.WaitOne(0)) { Write-Log 'watch: already running'; return }
     Add-Type -AssemblyName System.Windows.Forms
     Import-VDesk
@@ -321,7 +322,7 @@ function Start-Watcher {
     $script:saveRunspace = [runspacefactory]::CreateRunspace()
     $script:saveRunspace.ApartmentState = 'MTA'
     $script:saveRunspace.Open()
-    $script:watcher = New-Object DesktopRestore.ShutdownWatcher
+    $script:watcher = New-Object ReopenDesktop.ShutdownWatcher
     $script:watcher.Log = [Action[string]]{ param($m) Write-Log $m }
     $script:watcher.Save = [Action]{
         $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -340,8 +341,12 @@ function Start-Watcher {
 
 function Stop-Watcher {
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'desktop-restore\.ps1.*-(Watch|Login)' } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force; Write-Host "Stopped the running watcher (pid $($_.ProcessId))." }
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'reopen-desktop\.ps1.*-(Watch|Login)' } |
+        ForEach-Object {
+            Stop-Process -Id $_.ProcessId -Force
+            Wait-Process -Id $_.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
+            Write-Host "Stopped the running watcher (pid $($_.ProcessId))."
+        }
 }
 
 function Invoke-Restore {
@@ -381,8 +386,8 @@ function Restore-Snapshot($snap, $file) {
     else { $snap.apps = @($snap.apps | Where-Object { -not $_.risky }) }
     Import-VDesk
     Wait-ShellReady
-    if (-not [DesktopRestore.VD]::DesktopsSupported) { Write-Log "restore: $NoDesktops" }
-    [DesktopRestore.VD]::EnsureDesktops([int]$snap.desktops)
+    if (-not [ReopenDesktop.VD]::DesktopsSupported) { Write-Log "restore: $NoDesktops" }
+    [ReopenDesktop.VD]::EnsureDesktops([int]$snap.desktops)
 
     # Chrome first: it takes the longest to bring its windows back.
     $chromeWanted = @($snap.chrome).Count -gt 0
@@ -400,7 +405,7 @@ function Restore-Snapshot($snap, $file) {
     foreach ($s in $snap.claude) {
         if ($live -contains $s.sessionId) { Write-Log "restore: $($s.name) is already running"; continue }
         if (-not (Test-Path $s.cwd)) { Write-Log "restore: folder missing for $($s.name): $($s.cwd)"; continue }
-        $known = @([DesktopRestore.VD]::Windows((Get-WtPids)) | ForEach-Object Hwnd)
+        $known = @([ReopenDesktop.VD]::Windows((Get-WtPids)) | ForEach-Object Hwnd)
         try { Start-Process wt.exe -ArgumentList "-w new -d `"$($s.cwd)`" cmd /k claude --resume $($s.sessionId)" }
         catch { Write-Log "restore: could not start Windows Terminal for $($s.name): $($_.Exception.Message)"; continue }
         $w = Wait-NewWindow { Get-WtPids } $known
@@ -418,13 +423,13 @@ function Restore-ChromeWindows($saved) {
     # Wait until Chrome's window count stops changing (or it has them all).
     $deadline = (Get-Date).AddSeconds(90); $last = -1; $stableSince = Get-Date
     while ((Get-Date) -lt $deadline) {
-        $cur = @([DesktopRestore.VD]::Windows((Get-ChromeBrowserPids)) | Where-Object Class -eq 'Chrome_WidgetWin_1')
+        $cur = @([ReopenDesktop.VD]::Windows((Get-ChromeBrowserPids)) | Where-Object Class -eq 'Chrome_WidgetWin_1')
         if ($cur.Count -ne $last) { $last = $cur.Count; $stableSince = Get-Date }
         if ($cur.Count -ge $saved.Count -or ($cur.Count -gt 0 -and ((Get-Date) - $stableSince).TotalSeconds -ge 10)) { break }
         Start-Sleep 1
     }
     Start-Sleep 3   # let titles settle as tabs load
-    $n = Set-MatchingWindows @([DesktopRestore.VD]::Windows((Get-ChromeBrowserPids)) | Where-Object Class -eq 'Chrome_WidgetWin_1') $saved
+    $n = Set-MatchingWindows @([ReopenDesktop.VD]::Windows((Get-ChromeBrowserPids)) | Where-Object Class -eq 'Chrome_WidgetWin_1') $saved
     Write-Log "restore: placed $n of $($saved.Count) Chrome windows"
 }
 
@@ -480,7 +485,7 @@ function Restore-ExplorerWindow($a) {
         $special = $a.folder.StartsWith('::')
         if (-not $special -and -not (Test-Path -LiteralPath $a.folder)) { Write-Log "restore: folder missing: $($a.folder)"; return }
         $getPids = { Get-ExePids $a.exe }
-        $known = @([DesktopRestore.VD]::Windows((& $getPids)) | ForEach-Object Hwnd)
+        $known = @([ReopenDesktop.VD]::Windows((& $getPids)) | ForEach-Object Hwnd)
         [void](Start-App $a.exe $(if ($special) { "shell:$($a.folder)" } else { Format-PathArgument $a.folder }))
         $w = Wait-NewWindow $getPids $known
         if (-not $w) { Write-Log "restore: no window appeared for File Explorer $($a.folder)"; return }
@@ -563,16 +568,29 @@ function Restore-Apps($apps) {
 
 # Windows of these processes that look like the saved one (not a splash screen) and are not placed yet.
 function Get-OpenWindows($a, $procIds) {
-    [DesktopRestore.VD]::Windows([int[]]@($procIds)) | Where-Object {
-        (Get-ClassStem $_.Class) -eq $a.class -and -not $script:usedWindows.Contains($_.Hwnd) -and [DesktopRestore.VD]::IsAppWindow($_.Hwnd) }
+    [ReopenDesktop.VD]::Windows([int[]]@($procIds)) | Where-Object {
+        (Get-ClassStem $_.Class) -eq $a.class -and -not $script:usedWindows.Contains($_.Hwnd) -and [ReopenDesktop.VD]::IsAppWindow($_.Hwnd) }
 }
 
 function Invoke-Install {
+    Stop-Watcher
+    if ($PSScriptRoot -ne $AppDir) {
+        New-Item -ItemType Directory -Force $AppDir | Out-Null
+        foreach ($f in 'reopen-desktop.ps1', 'VDesk.cs') {
+            Copy-Item (Join-Path $PSScriptRoot $f) $AppDir -Force
+            Unblock-File (Join-Path $AppDir $f)
+        }
+    }
+    # A downloaded VDesk.cs can be dated before the DLL of an older version, so always compile again.
+    try { Remove-Item (Join-Path $Root 'VDesk.dll') } catch { }
+    Import-VDesk
+
+    $script = Join-Path $AppDir 'reopen-desktop.ps1'
     $vbs = Join-Path $Root 'run-hidden.vbs'
     @"
-' Runs desktop-restore.ps1 with no console window. Usage: wscript run-hidden.vbs -Save
+' Runs reopen-desktop.ps1 with no console window. Usage: wscript run-hidden.vbs -Save
 Set sh = CreateObject("WScript.Shell")
-sh.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$PSCommandPath"" " & WScript.Arguments(0), 0, False
+sh.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$script"" " & WScript.Arguments(0), 0, False
 "@ | Set-Content $vbs -Encoding ascii
 
     $action  = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbs`" -Save"
@@ -580,7 +598,7 @@ sh.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$PSCommandPath
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
                   -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
-        -Description 'Snapshots open windows and Claude Code sessions for desktop-restore.ps1' -Force | Out-Null
+        -Description 'Snapshots open windows and Claude Code sessions for reopen-desktop.ps1' -Force | Out-Null
 
     $sh = New-Object -ComObject WScript.Shell
     $lnk = $sh.CreateShortcut($StartupLnk)
@@ -588,20 +606,21 @@ sh.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$PSCommandPath
     $lnk.Arguments = "`"$vbs`" -Login"
     $lnk.Description = 'Restore open windows and Claude Code sessions after a restart'
     $lnk.Save()
-    Stop-Watcher
-    Import-VDesk      # while no watcher locks the DLL
     Start-Process wscript.exe -ArgumentList "`"$vbs`" -Watch"
-    Write-Host "Installed: task '$TaskName' saves every 5 minutes; a watcher (started now and at every sign-in)"
-    Write-Host "saves when Windows restarts or shuts down; '$StartupLnk' offers the restore at sign-in."
-    Write-Host "Snapshots and log: $Root"
-    if (-not [DesktopRestore.VD]::DesktopsSupported) { Write-Warning $NoDesktops }
+    Start-Process wscript.exe -ArgumentList "`"$vbs`" -Save"
+    Write-Host ''
+    Write-Host 'Reopen Desktop is installed. Your open windows are saved every 5 minutes and when Windows restarts or shuts down.'
+    Write-Host 'After the next sign-in it asks which ones to bring back.'
+    Write-Host "Everything is in $Root; you can delete the downloaded files."
+    if (-not [ReopenDesktop.VD]::DesktopsSupported) { Write-Warning $NoDesktops }
 }
 
 function Invoke-Uninstall {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Remove-Item $StartupLnk -ErrorAction SilentlyContinue
     Stop-Watcher
-    Write-Host "Removed the scheduled task and the startup shortcut. Snapshots are kept in $Root."
+    Remove-Item $AppDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "Uninstalled. The snapshots and the log are still in $Root; delete that folder to remove them too."
 }
 
 try {

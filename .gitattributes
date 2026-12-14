@@ -1,0 +1,4 @@
+# Windows line endings, stored and checked out exactly as they are.
+*.ps1 -text
+*.cs  -text
+*.cmd -text

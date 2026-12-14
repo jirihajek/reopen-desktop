@@ -1,4 +1,4 @@
-// Win32 + virtual-desktop helpers for desktop-restore.ps1 (Windows 10 22H2, build 19045).
+// Win32 + virtual-desktop helpers for reopen-desktop.ps1 (Windows 10 22H2, build 19045).
 // Reading a window's desktop uses the documented IVirtualDesktopManager.
 // Listing desktops and moving other processes' windows uses the undocumented
 // IVirtualDesktopManagerInternal (the Windows 10 19041+ layout); Windows 11 changed these GUIDs.
@@ -8,7 +8,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace DesktopRestore
+namespace ReopenDesktop
 {
     [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("6D5140C1-7436-11CE-8034-00AA006009FA")]
     interface IServiceProvider10
@@ -90,7 +90,7 @@ namespace DesktopRestore
         {
             SetProcessShutdownParameters(0x3FF, 0);   // be asked as early as possible
             var cp = new System.Windows.Forms.CreateParams();
-            cp.Caption = "DesktopRestore shutdown watcher";
+            cp.Caption = "ReopenDesktop shutdown watcher";
             CreateHandle(cp);                         // top-level but never shown
         }
 
